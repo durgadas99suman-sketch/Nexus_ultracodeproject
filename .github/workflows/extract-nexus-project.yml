@@ -1,0 +1,120 @@
+name: Extract NEXUS ULTRA CODE project
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  extract-project:
+    name: Extract audited ZIP into repository root
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Validate and extract project ZIP
+        env:
+          ZIP_NAME: nexus-ultra-code-v0.1-alpha-AUDITED.zip
+        run: |
+          set -euo pipefail
+
+          if [ ! -f "$ZIP_NAME" ]; then
+            echo "::error::Cannot find $ZIP_NAME in the repository root. Upload the ZIP there first."
+            exit 1
+          fi
+
+          # Keep this workflow: the ZIP contains build.yml, but not this extractor.
+          if [ ! -f ".github/workflows/extract.yml" ]; then
+            echo "::error::Expected this workflow at .github/workflows/extract.yml"
+            exit 1
+          fi
+          cp .github/workflows/extract.yml "$RUNNER_TEMP/extract.yml"
+
+          # Validate the archive before extracting it.
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import stat
+          import zipfile
+
+          archive = pathlib.Path(os.environ["ZIP_NAME"])
+          destination = pathlib.Path(os.environ["RUNNER_TEMP"]) / "nexus-project"
+          destination.mkdir(parents=True, exist_ok=True)
+          required = {
+              "settings.gradle.kts",
+              "build.gradle.kts",
+              "gradlew",
+              ".github/workflows/build.yml",
+              "docs/AUDIT_REPORT.md",
+              "docs/audit-changes.diff",
+          }
+
+          with zipfile.ZipFile(archive) as zf:
+              bad_member = zf.testzip()
+              if bad_member:
+                  raise SystemExit(f"ZIP integrity check failed at: {bad_member}")
+
+              names = set()
+              for info in zf.infolist():
+                  name = info.filename
+                  if not name:
+                      continue
+                  path = pathlib.PurePosixPath(name)
+                  if path.is_absolute() or ".." in path.parts or "\\" in name:
+                      raise SystemExit(f"Unsafe ZIP path: {name}")
+                  if path.parts and ":" in path.parts[0]:
+                      raise SystemExit(f"Unsafe ZIP path: {name}")
+
+                  # Refuse symlinks so archive entries cannot point outside the project.
+                  mode = (info.external_attr >> 16) & 0o170000
+                  if mode == stat.S_IFLNK:
+                      raise SystemExit(f"Symlinks are not allowed in the project ZIP: {name}")
+
+                  names.add(name.rstrip("/"))
+
+              missing = sorted(required - names)
+              if missing:
+                  raise SystemExit("ZIP is missing required project files: " + ", ".join(missing))
+
+              zf.extractall(destination)
+
+          print(f"Validated and extracted {len(names)} ZIP entries.")
+          PY
+
+          # Replace old repository contents with the audited project, keeping .git.
+          find . -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf -- {} +
+          cp -a "$RUNNER_TEMP/nexus-project/." .
+
+          # Restore this extractor after replacing the repository contents.
+          mkdir -p .github/workflows
+          cp "$RUNNER_TEMP/extract.yml" .github/workflows/extract.yml
+
+          # Ensure GitHub's Linux runner can execute the Gradle wrapper.
+          chmod +x gradlew
+          rm -f "$ZIP_NAME"
+
+          test -f settings.gradle.kts
+          test -f app/build.gradle.kts
+          test -f .github/workflows/build.yml
+          test -x gradlew
+
+          echo "Project extracted. Claude's build workflow is now at .github/workflows/build.yml."
+
+      - name: Commit extracted project to this branch
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+
+          if git diff --cached --quiet; then
+            echo "No repository changes to commit."
+            exit 0
+          fi
+
+          git commit -m "Extract audited NEXUS ULTRA CODE project"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
